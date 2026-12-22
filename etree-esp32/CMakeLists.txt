@@ -10,7 +10,7 @@ endif()
 set(CMAKE_CXX_STANDARD 20)              # C++/WinRT (bt_pc.cpp)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_executable(etree-esp32 main.cpp bt.cpp bt_pc.cpp bt.h bt_internal.h btlink.h esp32link.h qemu_esp32_api.h)
+add_executable(etree-esp32 main.cpp bt.cpp bt_pc.cpp bt.h bt_internal.h btlink.h nowlink.cpp nowlink.h esp32link.h qemu_esp32_api.h)
 target_compile_definitions(etree-esp32 PRIVATE _CRT_SECURE_NO_WARNINGS)
 # static C runtime: users don't need the VC++ redistributable
 set_property(TARGET etree-esp32 PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

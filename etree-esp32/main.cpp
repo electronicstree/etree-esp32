@@ -41,6 +41,7 @@
 #include "esp32link.h"
 #include "qemu_esp32_api.h"
 #include "bt.h"
+#include "nowlink.h"
 
 // ---------------------------------------------------------------------------
 //  globals
@@ -56,6 +57,7 @@ static QemuTimerStorage g_timer;
 static short       g_pinmap[E32LINK_MAX_PINS];
 static uint32_t*   g_uartBaud[3] = { nullptr, nullptr, nullptr };
 static bool        g_enHeld = false;   // EN pin low: chip held in reset
+static bool        g_enReset = false;  // ... and the reset of this EN low is done: the CPUs can be stopped
 struct PwmOut { bool on; uint32_t duty1000; uint32_t freq; };
 static PwmOut      g_pwm[E32LINK_MAX_PINS];   // what each board pin outputs from the LEDC
 struct BusPins { uint32_t b, c; };
@@ -907,6 +909,16 @@ static void enterSleep()
     if (!deep && (ena & 0xC0)) uartWakeStart(ena);
 }
 
+// EN low ends a sleep at once: a normal reset follows
+static void endSleepByEn()
+{
+    if (!g_deepSleep && !g_lightSleep) return;
+    if (g_lightSleep) uartWakeStop();
+    g_deepSleep = g_lightSleep = false;
+    stallCpu(0, false);
+    stallCpu(1, false);
+}
+
 // every slice: wake up when a source is true
 static void updateSleep()
 {
@@ -915,11 +927,6 @@ static void updateSleep()
         *(int64_t*)((uint8_t*)g_soc + OFS_RTC_CNTL + OFS_RTCC_TIME_BASE) = g_rtcBase;
     }
     if (!g_deepSleep && !g_lightSleep) return;
-    if (g_deepSleep && g_enHeld) {                        // EN low ends the sleep: a normal reset follows
-        g_deepSleep = false;
-        stallCpu(0, false); stallCpu(1, false);
-        return;
-    }
     if (g_deepSleep) {
         // one chip reset (peripherals off, the model releases the pins), then both cores stall
         if (g_sleepStep == 0) { g_sleepStep = 1; g_engineChipReset = true; q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_); return; }
@@ -1033,6 +1040,78 @@ static void installSleep()
     elog("sleep registers installed (deep / light sleep: timer, ext0, ext1)");
 }
 
+// ---------------------------------------------------------------------------
+//  Wi-Fi TSF clocks (time in us, 64 bits), 0x3FF75010-0x3FF75067 (WDEV block), as the Wi-Fi library
+//  uses them (hal_get_tsf_time, hal_mac_tsf_reset): CTRL 0x10 bit 0 / 1 copy the station / soft-AP clock
+//  to 0x14, 0x18 / 0x54, 0x58 (low, high); bit 6 / 7 load it from 0x24, 0x28 / 0x60, 0x64.
+//  QEMU has nothing here (always 0), but the clocks must run: wDev_Get_Next_TBTT() adds the beacon
+//  interval until the beacon time is after the soft-AP's clock. With a clock at 0 it went round the
+//  whole 32 bits for every beacon: soft-AP ran 3-4 times slower.
+// ---------------------------------------------------------------------------
+enum { TSF_OFS = 0x10, TSF_SIZE = 0x58, TSF_CTRL = 0 };           // offsets below: from 0x3FF75010
+static uint32_t g_tsfReg[TSF_SIZE / 4];
+static uint64_t g_tsfBase[2];                                    // clock n = now (us) + base (unsigned, wraps)
+static QemuMemoryRegionOps g_tsfOps;
+static QemuMemoryRegionStorage g_tsfMr[2];
+
+static void tsfReset()
+{
+    memset(g_tsfReg, 0, sizeof(g_tsfReg));
+    for (uint64_t& b : g_tsfBase) b = 0 - (uint64_t)(now_ns() / 1000);
+}
+
+static uint64_t tsf_read(void*, uint64_t addr, unsigned)
+{
+    return addr / 4 < TSF_SIZE / 4 ? g_tsfReg[addr / 4] : 0;
+}
+
+static void tsf_write(void*, uint64_t addr, uint64_t data, unsigned)
+{
+    if (addr / 4 >= TSF_SIZE / 4) return;
+    uint32_t v = (uint32_t)data;
+    if (addr / 4 == TSF_CTRL)
+    {
+        static const int LOAD[2] = { (0x24 - TSF_OFS) / 4, (0x60 - TSF_OFS) / 4 };      // low, then high
+        static const int TIME[2] = { (0x14 - TSF_OFS) / 4, (0x54 - TSF_OFS) / 4 };
+        const uint64_t us = (uint64_t)(now_ns() / 1000);
+        const uint32_t rise = v & ~g_tsfReg[TSF_CTRL];
+        for (int n = 0; n < 2; n++)
+        {
+            if (v & (0x40u << n)) g_tsfBase[n] = (((uint64_t)g_tsfReg[LOAD[n] + 1] << 32) | g_tsfReg[LOAD[n]]) - us;
+            if (rise & (1u << n))
+            {
+                const uint64_t t = us + g_tsfBase[n];
+                g_tsfReg[TIME[n]] = (uint32_t)t;
+                g_tsfReg[TIME[n] + 1] = (uint32_t)(t >> 32);
+            }
+        }
+        v &= ~0x1C0u;                                            // the load bits clear themselves
+    }
+    g_tsfReg[addr / 4] = v;
+}
+
+static void installTsf()
+{
+    memset(&g_tsfOps, 0, sizeof(g_tsfOps));
+    g_tsfOps.read = tsf_read;
+    g_tsfOps.write = tsf_write;
+    g_tsfOps.endianness = 2;
+    g_tsfOps.valid_min_access_size = 1;
+    g_tsfOps.valid_max_access_size = 4;
+    g_tsfOps.impl_min_access_size = 4;
+    g_tsfOps.impl_max_access_size = 4;
+    tsfReset();
+    void* sys = q_get_system_memory();
+    const uint64_t base[2] = { 0x3FF75000ull, 0x60035000ull };
+    for (int k = 0; k < 2; k++)
+    {
+        memset(&g_tsfMr[k], 0, sizeof(g_tsfMr[k]));
+        q_mr_init_io(&g_tsfMr[k], nullptr, &g_tsfOps, nullptr, "esp32link.wifi.tsf", TSF_SIZE);
+        q_mr_add_overlap(sys, base[k] + TSF_OFS, &g_tsfMr[k], 10);
+    }
+    elog("Wi-Fi TSF clocks installed");
+}
+
 static void onSystemReset(void*)
 {
     bool chip = true;
@@ -1068,6 +1147,7 @@ static void onSystemReset(void*)
     i2csReset();                                   // ... and the I2C slave (the model forgets it)
     spisReset();                                   // ... and the SPI slave
     canReset();                                    // ... and TWAI (the model releases the CAN pins)
+    tsfReset();                                    // ... and the Wi-Fi clocks
     i2sReset();                                    // ... and I2S (the model releases the I2S pins)
     if (g_btOn) btReset();                         // ... and the Bluetooth controller
     if (!g_deepSleep && !g_wakeResetPending)
@@ -1078,9 +1158,10 @@ static void onSystemReset(void*)
     memset(g_busPinsSent, 0, sizeof(g_busPinsSent));  // ... and its bus pins
     g_dac[0] = g_dac[1] = -1;                    // ... and its DAC outputs
     memset(g_rmtPin, 0, sizeof(g_rmtPin));       // ... and its RMT pins (the model released them all)
+    if (g_enHeld) g_enReset = true;              // the next slice stops the CPUs
     if (g_enHeld || g_deepSleep)
     {
-        if (g_heldAnnounced) return;            // held (EN low / deep sleep): we reset every slice, say it once
+        if (g_heldAnnounced) return;            // held (EN low / deep sleep): say it once
         g_heldAnnounced = true;
         toModel(E32_EV_RESET, 0, 0);
     }
@@ -4157,6 +4238,88 @@ static void updateWifiForward()
          r < 0 ? " (FAILED)" : "");
 }
 
+// ESP-NOW (--espnow): the engine is the network of the Wi-Fi device (nowlink.cpp), QEMU's side is a hub port with
+// nothing else on the hub. Three QEMU functions are redirected (a jump at the entry), only in this mode:
+//  - qemu_send_packet -> nowSendPacket (only the Wi-Fi device has a -nic)
+//  - set_interrupt() of the Wi-Fi device: the register write raised "frame sent" (0x80) at once, also when the
+//    frame still waits for the ACK of the other part. The firmware read "no ACK" and sent the frame again, up to
+//    about 30 times. Now it is raised at once only when nothing is to wait for; else QEMU raises it itself
+//    (Esp32_WLAN_frame_delivered) when the ACK comes or after 10 ms.
+// Received frames go into the device's own receive function (NetClientState +0 = NetClientInfo, +0x10 = receive).
+static bool g_nowOn = false;
+static uint8_t* const* g_phyaMem = nullptr;          // QEMU's pointer to the PHYA registers, ACK result at +0x270 / +0x320
+static void* (*q_nowGetQueue)(void* nic) = nullptr;
+static void (*q_nowSetIrq)(void* irq, int level) = nullptr;
+
+static int64_t nowSendPacket(void*, const uint8_t* buf, int size)
+{
+    if (size > 0) nowlinkSend(buf, (size_t)size);
+    return size;
+}
+
+static void nowSetInterrupt(uint8_t* wifi, uint32_t bits)
+{
+    if (bits == 0x80 && *g_phyaMem && *(const uint32_t*)(*g_phyaMem + 0x320)) return;     // waits for the ACK
+    *(uint32_t*)(wifi + 0x440) |= bits;                  // Esp32WifiState: raw_interrupt, irq
+    q_nowSetIrq(*(void**)(wifi + 0x448), 1);
+}
+
+static bool nowHook(void* fn, void* to)                  // mov rax, to; jmp rax
+{
+    uint8_t code[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    memcpy(code + 2, &to, 8);
+    DWORD old = 0;
+    if (!VirtualProtect(fn, sizeof(code), PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(fn, code, sizeof(code));
+    VirtualProtect(fn, sizeof(code), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, sizeof(code));
+    return true;
+}
+
+// false: this QEMU build is different or the port is not usable, QEMU's own socket is used
+static bool nowInstall(HMODULE q, int port)
+{
+    static const uint8_t setInt[31] = { 0x55, 0x48,0x89,0xE5, 0x48,0x83,0xEC,0x20, 0x48,0x89,0x4D,0x10, 0x89,0x55,0x18, 0x48,0x8B,0x45,0x10,
+                                        0x8B,0x80,0x40,0x04,0x00,0x00, 0x0B,0x45,0x18, 0x89,0xC2, 0x48 };
+    static const uint8_t setStat[10] = { 0x55, 0x48,0x89,0xE5, 0x89,0x4D,0x10, 0x48,0x8B,0x05 };       // ... mov rax,[rip+disp32]
+    uint8_t* sendPacket = (uint8_t*)GetProcAddress(q, "qemu_send_packet");
+    uint8_t* delivered = (uint8_t*)GetProcAddress(q, "Esp32_WLAN_frame_delivered");
+    uint8_t* status = (uint8_t*)GetProcAddress(q, "Esp32_WLAN_Set_Packet_Status");
+    q_nowGetQueue = (void* (*)(void*))GetProcAddress(q, "qemu_get_queue");
+    q_nowSetIrq = (void (*)(void*, int))GetProcAddress(q, "qemu_set_irq");
+    uint8_t* setInterrupt = delivered ? delivered - 0x4D : nullptr;                 // the static function before it
+    if (!sendPacket || !delivered || !status || !q_nowGetQueue || !q_nowSetIrq
+        || memcmp(setInterrupt, setInt, sizeof(setInt)) != 0 || memcmp(status, setStat, sizeof(setStat)) != 0)
+    {
+        elog("ESP-NOW: code not found (other QEMU build) - QEMU's own link is used");
+        return false;
+    }
+    int32_t disp;
+    memcpy(&disp, status + 10, 4);
+    g_phyaMem = (uint8_t* const*)(status + 14 + disp);
+    if (!nowlinkOpen(port, elog)) return false;
+    if (!nowHook(setInterrupt, (void*)nowSetInterrupt)) elog("ESP-NOW: VirtualProtect failed - frames may be repeated");
+    if (!nowHook(sendPacket, (void*)nowSendPacket)) elog("ESP-NOW: VirtualProtect failed - nothing is sent");
+    g_nowOn = true;
+    return true;
+}
+
+// every slice. deaf: asleep or EN low, the frames are lost
+static void nowSlice(bool deaf)
+{
+    static uint8_t buf[2048];
+    void* nic = g_soc ? *(void**)((uint8_t*)g_soc + OFS_WIFI + OFS_WIFI_NIC) : nullptr;
+    void* nc = nic ? q_nowGetQueue(nic) : nullptr;
+    for (int i = 0; i < 64; i++)
+    {
+        const size_t n = nowlinkReceive(buf, sizeof(buf));
+        if (!n) break;
+        if (deaf || !nc || n < 14) continue;
+        typedef int64_t (*receive_fn)(void* nc, const uint8_t* buf, size_t size);
+        (*(receive_fn*)(*(uint8_t**)nc + 0x10))(nc, buf, n);
+    }
+}
+
 // QEMU's virtual access points are a table in esp32_wifi_ap.c (RVA 0x7775E0 of this DLL build):
 // 3 records of 24 bytes { const char* ssid; int channel; int rssi; uint8_t mac[6]; }, then the count.
 // --wifi-ssid gives the first one ("PICSimLabWifi") the user's name, so a sketch can use its real SSID.
@@ -4256,13 +4419,21 @@ static void applyInputs()
             spisEvent((int)e.a, (int)(e.b & 0xFF), (int)((e.b >> 8) & 0xFF), e.c);
             break;
         case E32_EV_EN:
-            // EN low: the chip is held in reset (reset again at every slice).
-            // EN high: one last reset, then it boots.
+            // EN low: one reset, then both CPUs are stopped (RUNSTALL, as in deep sleep; a reset in
+            // every slice was very slow). EN high: the CPUs go on, one more reset, then it boots.
             // Both are CHIP resets: without the mark the reset hook may take them for a one-CPU restart
             // (it depends on the order of QEMU's reset handlers) and never tell the model "running
             // again" - the model then stayed held and ignored the chip (EN button, 25 Oct 2026).
-            if (!e.b && !g_enHeld) { g_enHeld = true; g_engineChipReset = true; q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_); elog("EN low: held in reset"); }
-            else if (e.b && g_enHeld) { g_enHeld = false; g_engineChipReset = true; q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_); elog("EN high: booting"); }
+            if (!e.b && !g_enHeld) { endSleepByEn(); g_enHeld = true; g_enReset = false; g_engineChipReset = true; q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_); elog("EN low: held in reset"); }
+            else if (e.b && g_enHeld)
+            {
+                g_enHeld = false;
+                stallCpu(0, false);
+                g_cpuStalled[1] = false;             // core 1: the reset / boot stalls it until the app starts it
+                g_engineChipReset = true;
+                q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_);
+                elog("EN high: booting");
+            }
             break;
         default:
             break;
@@ -4272,13 +4443,28 @@ static void applyInputs()
         if (rxn[u]) q_uart_receive(u, rx[u], rxn[u]);
 }
 
+// QEMU's eFuse read takes 100 ms (esp32_efuse.c: interval_ns = 100000000, its comment says 10 ms). The v3 ROM
+// reads the eFuses 3 times at every start (power on, reset, deep sleep) and polls EFUSE_CMD (0x3FF5A104): 0.3 s
+// simulated, 12 s real. A real read is much shorter: end it at the next slice. Programming keeps QEMU's time.
+// Offsets: Esp32SocState / Esp32EfuseState (DWARF).
+enum { OFS_EFUSE = 0x12100, OFS_EFUSE_OP_TIMER = 0x450, OFS_EFUSE_CMD = 0x684 };
+
+static void efuseReadDone(int64_t now)
+{
+    if (!g_soc) return;
+    uint8_t* e = (uint8_t*)g_soc + OFS_EFUSE;
+    if (*(const uint32_t*)(e + OFS_EFUSE_CMD) == 1)              // 1 = read, 2 = program
+        q_timer_mod_ns((QemuTimerStorage*)(e + OFS_EFUSE_OP_TIMER), now);
+}
+
 static void lockstep_cb(void*)
 {
-    // while every core is stalled (sleep) the slices run here in a loop: returning to QEMU
+    // while every core is stalled (sleep, EN low) the slices run here in a loop: returning to QEMU
     // would need a wake-up of its idle CPU thread for every slice (slow on Windows)
     for (;;)
     {
         int64_t now = now_ns();
+        efuseReadDone(now);
 
         // MCPWM outputs up to now go out BEFORE 'reached': the model takes the events
         // when it sees 'reached', later ones would come after Proteus passed their time
@@ -4305,9 +4491,10 @@ static void lockstep_cb(void*)
 
         applyInputs();
         updateSleep();               // deep / light sleep: reset + stall, wake-up sources
-        if (g_enHeld) q_reset_request(SHUTDOWN_CAUSE_GUEST_RESET_);
+        if (g_enHeld) { if (g_enReset) { stallCpu(0, true); stallCpu(1, true); } }   // EN low: nothing runs
         else if (g_deepSleep) {}     // stalled: nothing runs
         else { updatePulls(); updatePwm(); updateDac(); updateRouting(); updateRmtRx(); updatePcnt(); updateMcpwm(); updateI2s(); spisRoute(); updateCan(); updateWifiForward(); }
+        if (g_nowOn) nowSlice(g_enHeld || g_deepSleep || g_lightSleep);   // ESP-NOW link
         if (g_btOn) btSlice(now_ns());   // Bluetooth link to the other parts (also while asleep: nothing is sent then)
         plantResetMarker();          // put the marker back if a chip reset wiped it
         setBootTime();               // PC clock: again if the boot code or a reset cleared it
@@ -4316,7 +4503,7 @@ static void lockstep_cb(void*)
         // from the simulator is seen at least once per slice
         int64_t next = now + g_sliceNs;
         if (next > grant) next = grant;
-        if ((g_deepSleep || g_lightSleep) && allCoresStalled())
+        if ((g_deepSleep || g_lightSleep || (g_enHeld && g_enReset)) && allCoresStalled())
         {
             advanceVirtualClock(next - now_ns());   // nothing runs: move the clock on ourselves
             continue;                               // ... and do the next slice at once
@@ -4555,12 +4742,13 @@ int main(int argc, char** argv)
     };
     if (espnowPort > 0 && espnowPort < 65536)
     {
-        // ESP-NOW: QEMU sends every Wi-Fi frame of this ESP32 as a UDP multicast packet and gets
+        // ESP-NOW: every Wi-Fi frame of this ESP32 goes out as a UDP multicast packet, and we get
         // the ones of the other ESP32 parts (same port): no access point, no internet.
         if (wifi) elog("Wi-Fi: ESP-NOW mode, the internet (WIFI=YES) is off");
         args.push_back("-nic");
         // localaddr=127.0.0.1: the multicast stays on this PC (not on the local network)
-        args.push_back("socket,model=esp32_wifi,mcast=230.0.0.1:" + std::to_string(espnowPort) + ",localaddr=127.0.0.1");
+        if (nowInstall(q, espnowPort)) args.push_back("hubport,hubid=0,model=esp32_wifi");     // the engine is the network
+        else args.push_back("socket,model=esp32_wifi,mcast=230.0.0.1:" + std::to_string(espnowPort) + ",localaddr=127.0.0.1");
     }
     else if (wifi)
     {
@@ -4630,6 +4818,7 @@ int main(int argc, char** argv)
     installSpiSlave(q);
     installI2s(q);
     installSleep();
+    installTsf();
     if (g_btOn)
     {
         uint8_t mac[6] = { 0x10, 0x01, 0x00, 0xC4, 0x0A, 0x24 };   // QEMU's MAC without an efuse file
