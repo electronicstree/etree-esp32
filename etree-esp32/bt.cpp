@@ -415,6 +415,7 @@ static void connOnAdv(uint8_t addrType, const uint8_t* addr, uint8_t advType);
 static void connReceive(uint8_t type, const uint8_t* b, size_t bl);
 static void connReset();
 static void pcSlice();                                // PC bridge requests (BLEPC)
+static void brPairSlice(int64_t nowNs);               // Bluetooth Classic: a pairing the phone started
 
 static void hciCommand(const uint8_t* c, size_t len)
 {
@@ -791,6 +792,7 @@ void btSlice(int64_t nowNs)
 {
     pcSlice();
     if (g_sock == INVALID_SOCKET) return;
+    brPairSlice(nowNs);
     if (g_adv.on && g_status == 2 && nowNs >= g_advNext)
     {
         sendAdv();
@@ -848,7 +850,15 @@ struct Conn
     bool     br;                                  // Bluetooth Classic (BR/EDR) connection
     std::string name;                             // Classic: the peer's name (Remote Name Request)
     uint8_t  ltk[16];                             // master: the key of its LE Start Encryption
+    uint8_t  pairStep;                            // Classic pairing (brPairing): PAIR_...
+    bool     pairMitm;                            // both sides can show / type a number: authenticated key
+    uint32_t pairNumber;                          // the number both sides show (0 - 999999)
+    bool     pairPeer;                            // the phone started the pairing (brSecureFirst)
+    int64_t  pairEnd;                             // ... virtual time when it gives up
+    uint64_t pairWait;                            // ... PC time of the next "please wait" to the phone
+    std::vector<std::vector<uint8_t>> held;       // ... its data (ACL packets for the host) until the link is encrypted
 };
+enum { PAIR_NONE, PAIR_KEY, PAIR_IOCAP, PAIR_CONFIRM, PAIR_PASSKEY, PAIR_PIN };   // the host's answer we wait for
 static std::vector<Conn> g_conns;
 static uint16_t g_nextHandle = 1;
 
@@ -911,11 +921,194 @@ static void connUpdateComplete(const Conn& c)
     event(0x3E, p);
 }
 
+// ---- Bluetooth Classic pairing (Arduino core 4: BluetoothSerial asks for it) ----
+// The peer (the virtual phone) has no pairing of its own: this controller plays the peer's half too. The phone
+// has a display and yes / no keys and accepts at once. A key the host has stored is always right.
+// Security mode 4: the side that opens a channel (not SDP) first pairs and encrypts the link; the host drops a
+// phone that does not. brSecureFirst() does this for the phone when its L2CAP Connection Request arrives.
+static void brRelease(Conn& c)                        // the held data goes to the host now
+{
+    c.pairPeer = false;
+    for (auto& p : c.held) toHost(std::move(p));
+    c.held.clear();
+}
+
+static bool brSecureFirst(Conn& c, const std::vector<uint8_t>& p)   // p: ACL packet for the host. true: held
+{
+    if (!c.br) return false;
+    if (!c.pairPeer)
+    {
+        // first fragment, signaling channel, Connection Request (code 2), PSM not 1 (SDP), link not encrypted
+        bool open = p.size() >= 17 && ((p[2] >> 4) & 3) != 1 && get16(&p[7]) == 1 && p[9] == 0x02 && get16(&p[13]) != 1;
+        if (!open || c.encrypted || c.pairStep != PAIR_NONE || !(g_hostFeatures & 1)) return false;
+        c.pairPeer = true;
+        c.pairStep = PAIR_KEY;
+        c.pairEnd = 0;
+        c.pairWait = GetTickCount64() + 4000;
+        event(0x17, std::vector<uint8_t>(c.peer, c.peer + 6));   // Link Key Request
+    }
+    c.held.push_back(p);
+    return true;
+}
+
+static void brPairSlice(int64_t nowNs)
+{
+    for (Conn& c : g_conns)
+    {
+        if (!c.pairPeer) continue;
+        if (!c.pairEnd) c.pairEnd = nowNs + 30000000000LL;
+        if (nowNs >= c.pairEnd)                       // no answer from the sketch for 30 s: go on without
+        {
+            g_env.log("Bluetooth Classic: no answer to the pairing request (handle %u)", c.handle);
+            c.pairStep = PAIR_NONE;
+            brRelease(c);
+        }
+        else if (GetTickCount64() >= c.pairWait && !c.held.empty())
+        {
+            c.pairWait = GetTickCount64() + 4000;
+            const std::vector<uint8_t>& q = c.held.front();   // Connection Response "pending" for its request
+            std::vector<uint8_t> d;
+            add32(d, c.link);
+            d.push_back(2);
+            const uint8_t rsp[] = { 12, 0, 1, 0, 0x03, q[10], 8, 0, 0, 0, q[15], q[16], 1, 0, 1, 0 };
+            d.insert(d.end(), rsp, rsp + sizeof(rsp));
+            linkSend(MSG_ACL, d);
+        }
+    }
+}
+
+static void brPairDone(Conn& c, uint8_t status)
+{
+    c.pairStep = PAIR_NONE;
+    g_env.log("Bluetooth Classic: pairing %s (handle %u, status 0x%02X)", status ? "failed" : "OK", c.handle, status);
+    if (c.pairPeer)                                   // the phone asked: it encrypts now, or leaves
+    {
+        if (!status)
+        {
+            c.encrypted = true;
+            event(0x08, { 0, (uint8_t)c.handle, (uint8_t)(c.handle >> 8), 1 });   // Encryption Change: on
+            brRelease(c);
+            return;
+        }
+        std::vector<uint8_t> d;
+        add32(d, c.link);
+        d.push_back(0x05);                            // Authentication Failure
+        linkSend(MSG_DISC, d);
+        connGone(c.handle, 0x05);                     // c is gone after this
+        return;
+    }
+    event(0x06, { status, (uint8_t)c.handle, (uint8_t)(c.handle >> 8) });       // Authentication Complete
+}
+
+static void brNewKey(Conn& c, uint8_t type)           // Link Key Notification: the host stores the key
+{
+    std::vector<uint8_t> p(c.peer, c.peer + 6);
+    uint8_t key[16];
+    BCryptGenRandom(nullptr, key, sizeof(key), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    p.insert(p.end(), key, key + 16);
+    p.push_back(type);
+    event(0x18, p);
+}
+
+static void brSimplePairDone(Conn& c, uint8_t status) // Simple Pairing Complete, then the key and the result
+{
+    std::vector<uint8_t> p = { status };
+    p.insert(p.end(), c.peer, c.peer + 6);
+    event(0x36, p);
+    if (!status) brNewKey(c, c.pairMitm ? 0x05 : 0x04);   // P-192 combination key, (un)authenticated
+    brPairDone(c, status);
+}
+
+static int brPairing(uint16_t op, const uint8_t* a, size_t alen, std::vector<uint8_t>& r)
+{
+    if (op == 0x0411 || op == 0x0413 || op == 0x1408)     // commands with a connection handle
+    {
+        Conn* c = alen >= 2 ? connByHandle((uint16_t)(get16(a) & 0x0FFF)) : nullptr;
+        if (c && !c->br) return 0;
+        if (op == 0x1408)                                 // Read Encryption Key Size
+        {
+            if (!c) r[0] = 0x02;
+            r.push_back(alen >= 1 ? a[0] : 0); r.push_back(alen >= 2 ? a[1] : 0); r.push_back(16);
+            return 1;
+        }
+        if (!c || (op == 0x0413 && alen < 3)) { cmdStatus(op, 0x02); return 2; }
+        cmdStatus(op, 0);
+        if (op == 0x0411)                                 // Authentication Requested -> does the host have a key?
+        {
+            c->pairStep = PAIR_KEY;
+            event(0x17, std::vector<uint8_t>(c->peer, c->peer + 6));
+        }
+        else                                              // Set Connection Encryption
+        {
+            c->encrypted = a[2] != 0;
+            event(0x08, { 0, (uint8_t)c->handle, (uint8_t)(c->handle >> 8), (uint8_t)(a[2] ? 1 : 0) });
+            g_env.log("Bluetooth Classic: link %s (handle %u)", a[2] ? "encrypted" : "not encrypted", c->handle);
+        }
+        return 2;
+    }
+    // the host's answers, with the peer's address: Command Complete (status, address) first, then what follows
+    Conn* c = nullptr;
+    if (alen >= 6) for (Conn& x : g_conns) if (x.br && memcmp(x.peer, a, 6) == 0) c = &x;
+    static const struct { uint16_t op; uint8_t step, len; } ANSWER[] = {
+        { 0x040B, PAIR_KEY, 22 }, { 0x040C, PAIR_KEY, 6 }, { 0x040D, PAIR_PIN, 23 }, { 0x040E, PAIR_PIN, 6 },
+        { 0x042B, PAIR_IOCAP, 9 }, { 0x0434, PAIR_IOCAP, 7 }, { 0x042C, PAIR_CONFIRM, 6 }, { 0x042D, PAIR_CONFIRM, 6 },
+        { 0x042E, PAIR_PASSKEY, 10 }, { 0x042F, PAIR_PASSKEY, 6 } };
+    bool known = false, ok = false;
+    for (const auto& x : ANSWER) if (x.op == op) { known = true; ok = c && c->pairStep == x.step && alen >= x.len; }
+    if (!known) return 0;
+    r[0] = (uint8_t)(ok ? 0 : c ? 0x0C : 0x02);           // Command Disallowed / Unknown Connection
+    for (size_t i = 0; i < 6; i++) r.push_back(i < alen ? a[i] : 0);
+    cmdComplete(op, r);
+    if (!ok) return 2;
+    std::vector<uint8_t> addr(c->peer, c->peer + 6);
+    switch (op)
+    {
+    case 0x040B: brPairDone(*c, 0); break;                // Link Key Request Reply: paired before
+    case 0x040C:                                          // no key: pair now
+        if (g_hostFeatures & 1) { c->pairStep = PAIR_IOCAP; event(0x31, addr); }   // IO Capability Request
+        else { c->pairStep = PAIR_PIN; event(0x16, addr); }                        // PIN Code Request
+        break;
+    case 0x040D:                                          // PIN Code Request Reply (length, PIN)
+        g_env.log("Bluetooth Classic: PIN of the sketch: %.*s", (std::min)((int)a[6], 16), (const char*)a + 7);
+        brNewKey(*c, 0x00);                               // combination key
+        brPairDone(*c, 0);
+        break;
+    case 0x040E: brPairDone(*c, 0x06); break;             // no PIN: PIN or Key Missing
+    case 0x042B:                                          // IO Capability Request Reply (capability, OOB, requirements)
+    {
+        std::vector<uint8_t> p = addr;                    // IO Capability Response of the phone: display + yes / no,
+        p.push_back(1); p.push_back(0); p.push_back(5);   // no OOB data, bonding with MITM protection
+        event(0x32, p);
+        c->pairMitm = a[6] <= 2;                          // 3: the ESP32 has no input and no output ("just works")
+        BCryptGenRandom(nullptr, (PUCHAR)&c->pairNumber, sizeof(c->pairNumber), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        c->pairNumber %= 1000000;
+        if (a[6] == 2)                                    // the ESP32 has a keyboard only: it types the phone's number
+        {
+            c->pairStep = PAIR_PASSKEY;
+            g_env.log("Bluetooth Classic: the phone shows %06u", c->pairNumber);
+            event(0x34, addr);
+            break;
+        }
+        c->pairStep = PAIR_CONFIRM;
+        add32(addr, c->pairNumber);
+        event(0x33, addr);                                // User Confirmation Request
+        break;
+    }
+    case 0x0434: brSimplePairDone(*c, a[6]); break;       // refused by the host, with its reason
+    case 0x042C: brSimplePairDone(*c, 0); break;          // yes
+    case 0x042E: brSimplePairDone(*c, (uint8_t)(get32(a + 6) == c->pairNumber ? 0 : 0x05)); break;
+    default:     brSimplePairDone(*c, 0x05); break;       // no: Authentication Failure
+    }
+    return 2;
+}
+
 // 0 = not a connection command, 1 = Command Complete with r, 2 = answered here
 static int connCommand(uint16_t op, const uint8_t* a, size_t alen, std::vector<uint8_t>& r)
 {
     uint16_t h = alen >= 2 ? (uint16_t)(get16(a) & 0x0FFF) : 0xFFFF;
     Conn* c = connByHandle(h);
+    int pairing = brPairing(op, a, alen, r);
+    if (pairing) return pairing;
     switch (op)
     {
     case 0x200D:                                      // LE Create Connection
@@ -1017,7 +1210,7 @@ static int connCommand(uint16_t op, const uint8_t* a, size_t alen, std::vector<u
         add16(p, h);
         if (op == 0x041C) { p.push_back(alen >= 3 ? a[2] : 0); p.push_back(1); }
         bool page0 = op == 0x041B || (alen >= 3 && a[2] == 0);
-        for (int i = 0; i < 8; i++) p.push_back(page0 ? F[i] : 0);
+        for (int i = 0; i < 8; i++) p.push_back(page0 ? F[i] : alen >= 3 && a[2] == 1 && i == 0 ? 1 : 0);   // page 1: Simple Pairing
         event(op == 0x041B ? 0x0B : 0x23, p);
         return 2;
     }
@@ -1272,7 +1465,7 @@ static void connReceive(uint8_t type, const uint8_t* b, size_t bl)
         uint8_t pb = b[4] == 1 ? 1 : 2;               // continuing / first fragment (flushable, to the host)
         std::vector<uint8_t> p = { 0x02, (uint8_t)c->handle, (uint8_t)((c->handle >> 8) | (pb << 4)), (uint8_t)n, (uint8_t)(n >> 8) };
         p.insert(p.end(), b + 5, b + bl);
-        toHost(p);
+        if (!brSecureFirst(*c, p)) toHost(p);
         break;
     }
     case MSG_DISC:
