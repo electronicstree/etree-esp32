@@ -200,13 +200,15 @@ static void updatePwm();
 static void updateRouting();
 static void updateDac();
 
+static void updatePulls();
+static void rmtRxRoute();
 static void pcntRoute();
 static void mcRoute();
 static void mcRun(int u, int64_t to);
 static void spisRoute();
 static void cb_dir_pin(int pin, int isOutput)
 {
-    if (pin == -1) { updatePwm(); updateRouting(); pcntRoute(); mcRoute(); spisRoute(); return; }   // sync: GPIO matrix / IO MUX / LEDC changed
+    if (pin == -1) { updatePulls(); updatePwm(); updateRouting(); rmtRxRoute(); pcntRoute(); mcRoute(); spisRoute(); return; }   // sync: GPIO matrix / IO MUX / LEDC changed
     if (pin <= 0 || pin >= E32LINK_MAX_PINS) return;
     toModel(E32_EV_PIN_DIR, (uint16_t)pin, isOutput ? 1u : 0u);
 }
@@ -420,6 +422,7 @@ static void rtcio_write(void*, uint64_t addr, uint64_t data, unsigned)
         elog("RTC IO write 0x%02X = 0x%08X", (unsigned)addr, v);
     }
     if (addr == 0x84 || addr == 0x88) updateDac();      // PAD_DAC1 / PAD_DAC2: dacWrite
+    if (addr >= 0x7C) updatePulls();                    // pad registers: pull-ups at once (open drain by pinMode(INPUT_PULLUP))
 }
 
 static void installRtcio()
@@ -1435,8 +1438,11 @@ static void cb_rmt_event(const uint8_t ch, const uint32_t conf0, const uint32_t 
 // ---------------------------------------------------------------------------
 enum { OFS_RMT_CONF0 = 0x458, OFS_RMT_INT_RAW = 0x498, OFS_RMT_INT_EN = 0x49C, OFS_RMT_DATA = 0x4CC, OFS_RMT_IRQ = 0x440 };
 
+enum { OFS_I2C_IOMEM = 0x330, OFS_I2C_IRQ = 0x440, OFS_I2C_CTR = 0x484, OFS_MR_OPS = 0x50, OFS_MR_OPAQUE = 0x58, OFS_MR_SIZE = 0x70 };
+
 struct RmtRx
 {
+    int64_t  sinceNs = 0;      // start of the receiver: the model may still report an edge from before it (same slice)
     int      pin = 0;          // board pin the model reports edges for (0 = none)
     bool     on = false;       // rx_en
     bool     active = false;   // a frame is being received
@@ -1561,6 +1567,48 @@ static void uartWakeReset()
     for (int u = 0; u < 2; u++) g_uartWake[u] = UartWake();
 }
 
+// CONF0 / CONF1 of the 8 channels (0x20-0x5F) go to QEMU's RMT; a CONF1 write starts / stops the receiver at its exact time
+// (before: seen at the next slice, the first pulses of a frame were lost).
+enum { OFS_RMT_IOMEM = 0x330, RMT_CONF_BLK = 0x20 };
+static const QemuMemoryRegionOps* g_rmtOrig = nullptr;
+static void*                   g_rmtOpaque = nullptr;
+static QemuMemoryRegionOps     g_rmtConfOps;
+static QemuMemoryRegionStorage g_rmtConfMr[2];
+
+static uint64_t rmtconf_read(void*, uint64_t addr, unsigned size) { return g_rmtOrig->read(g_rmtOpaque, RMT_CONF_BLK + addr, size); }
+static void rmtconf_write(void*, uint64_t addr, uint64_t data, unsigned size)
+{
+    g_rmtOrig->write(g_rmtOpaque, RMT_CONF_BLK + addr, data, size);
+    if (addr & 4) rmtRxRoute();
+}
+
+static void installRmtConf()
+{
+    if (!g_soc) return;
+    uint8_t* st = (uint8_t*)g_soc + OFS_RMT;
+    uint8_t* mr = st + OFS_RMT_IOMEM;
+    g_rmtOrig = *(const QemuMemoryRegionOps**)(mr + OFS_MR_OPS);
+    g_rmtOpaque = *(void**)(mr + OFS_MR_OPAQUE);
+    if (!g_rmtOrig || g_rmtOpaque != (void*)st || !g_rmtOrig->read || !g_rmtOrig->write)
+    { elog("WARNING: QEMU's RMT looks different - the RMT receiver starts up to one time step late"); return; }
+    memset(&g_rmtConfOps, 0, sizeof(g_rmtConfOps));
+    g_rmtConfOps.read = rmtconf_read;
+    g_rmtConfOps.write = rmtconf_write;
+    g_rmtConfOps.endianness = 2;
+    g_rmtConfOps.valid_min_access_size = 1;
+    g_rmtConfOps.valid_max_access_size = 4;
+    g_rmtConfOps.impl_min_access_size = 4;
+    g_rmtConfOps.impl_max_access_size = 4;
+    const uint64_t base[2] = { 0x3FF56000ull, 0x60016000ull };
+    for (int k = 0; k < 2; k++)
+    {
+        memset(&g_rmtConfMr[k], 0, sizeof(g_rmtConfMr[k]));
+        q_mr_init_io(&g_rmtConfMr[k], nullptr, &g_rmtConfOps, nullptr, k ? "esp32link.rmtconf.alias" : "esp32link.rmtconf", 0x40);
+        q_mr_add_overlap(q_get_system_memory(), base[k] + RMT_CONF_BLK, &g_rmtConfMr[k], 10);
+    }
+    elog("RMT receiver: exact start time");
+}
+
 static void installRmtRx()
 {
     memset(&g_rmtStOps, 0, sizeof(g_rmtStOps));
@@ -1590,7 +1638,7 @@ static void rmtRxEdge(int pin, int level, int64_t ns)
     for (int ch = 0; ch < 8; ch++)
     {
         RmtRx& R = g_rmtRx[ch];
-        if (!R.on || R.pin != pin) continue;
+        if (!R.on || R.pin != pin || ns < R.sinceNs) continue;
         if (R.active)
         {
             if (level == R.level) continue;
@@ -1634,11 +1682,10 @@ static void rmtRxFinish(int ch)
         q_set_irq(*(void**)(g_soc + OFS_RMT + OFS_RMT_IRQ), 1);
 }
 
-// every slice: follow rx_en / routing, end frames after the idle threshold
-static void updateRmtRx()
+// follow rx_en / routing: at a CONF1 write, a GPIO matrix change and every slice
+static void rmtRxRoute()
 {
     if (!g_soc || !g_inSel) return;
-    const int64_t safeNs = e32_load64(&g_sh->grantNs) - 2 * g_sliceNs;    // Proteus has reported all edges before this
     for (int ch = 0; ch < 8; ch++)
     {
         RmtRx& R = g_rmtRx[ch];
@@ -1652,9 +1699,22 @@ static void updateRmtRx()
             if (en != R.on || pin != R.pin) elog("RMT RX ch%d %s, pin (board pin) %d", ch, en ? "on" : "off", pin);
             R.on = en;
             R.pin = pin;
+            R.sinceNs = now_ns();
             R.active = false;
             R.pulses.clear();
         }
+    }
+}
+
+// every slice: end frames after the idle threshold
+static void updateRmtRx()
+{
+    if (!g_soc || !g_inSel) return;
+    rmtRxRoute();
+    const int64_t safeNs = e32_load64(&g_sh->grantNs) - 2 * g_sliceNs;    // Proteus has reported all edges before this
+    for (int ch = 0; ch < 8; ch++)
+    {
+        RmtRx& R = g_rmtRx[ch];
         if (!R.active) continue;
         uint32_t conf0 = rmtReg(OFS_RMT_CONF0 + 4 * ch);
         double idleNs = (double)((conf0 >> 8) & 0xFFFF) * rmtTickPs(ch, conf0) / 1000.0;
@@ -3082,7 +3142,6 @@ static int cb_i2c_event(const uint8_t bus, const uint8_t addr, const uint16_t ev
 //  Interrupts: 0 rx_fifo_full (count >= threshold), 1 tx_fifo_empty (count <=
 //  threshold), 2 rx overflow, 7 trans_complete (STOP and repeated START).
 // ===========================================================================
-enum { OFS_I2C_IOMEM = 0x330, OFS_I2C_IRQ = 0x440, OFS_I2C_CTR = 0x484, OFS_MR_OPS = 0x50, OFS_MR_OPAQUE = 0x58, OFS_MR_SIZE = 0x70 };
 struct I2cSlave
 {
     std::deque<uint8_t> rx, tx;
@@ -3579,6 +3638,90 @@ static void installSpiSlave(HMODULE q)
         q_mr_add_overlap(sys, base[k], &g_spisMr[k], 10);
     }
     elog("SPI slave support installed (QEMU SPI block 0x%llX bytes)", (unsigned long long)size);
+}
+
+// ---------------------------------------------------------------------------
+//  SPI1 command register (0x3FF42000): flash mode QIO / QOUT (Arduino's default for ESP32 Dev Module).
+//  The "quad enable" bit of a GigaDevice flash is bit 1 of status register 2; QEMU's gd25q32 does not have that
+//  register (read 0x35 gives 0, write 0x31 is ignored). The IDF sets the bit, reads it back and stops: "Failed to set
+//  QIE bit", then "assert failed: __esp_system_init_fn_init_flash" (boot loop). Here: the register, and a QIO read
+//  (0xEB) is done as a normal read (0x03): QEMU moves whole bytes, the number of data lines makes no difference.
+//  Same as the ESP32-C3 / S3 engines; on the ESP32 the address is left-aligned in SPI_ADDR.
+// ---------------------------------------------------------------------------
+enum { SPI1_USER = 0x1C, SPI1_USER1 = 0x20, SPI1_USER2 = 0x24, SPI1_MOSI_DLEN = 0x28, SPI1_W0 = 0x80 };
+static const QemuMemoryRegionOps* g_spi1Orig = nullptr;
+static void*               g_spi1Opaque = nullptr;
+static QemuMemoryRegionOps g_spi1Ops;
+static QemuMemoryRegionStorage g_spi1Mr[2];
+static bool                g_flashQE = true;         // the flash keeps it without power, so no reset here
+
+static uint64_t spi1cmd_read(void*, uint64_t, unsigned size) { return g_spi1Orig->read(g_spi1Opaque, 0, size); }
+static void spi1cmd_write(void*, uint64_t, uint64_t data, unsigned size)
+{
+    auto rd = [](int ofs) -> uint32_t { return (uint32_t)g_spi1Orig->read(g_spi1Opaque, ofs, 4); };
+    auto wr = [](int ofs, uint32_t v) { g_spi1Orig->write(g_spi1Opaque, ofs, v, 4); };
+    const uint32_t USR = 1u << 18, WRDI = 1u << 29, DUMMY = 1u << 29, MOSI = 1u << 27;
+    if (data & USR)
+    {
+        const uint32_t user = rd(SPI1_USER), user1 = rd(SPI1_USER1), user2 = rd(SPI1_USER2);
+        switch (user2 & 0xFF)
+        {
+        case 0x35:                                   // read status register 2
+            wr(SPI1_W0, (rd(SPI1_W0) & ~0xFFu) | (g_flashQE ? 2u : 0u));
+            return;
+        case 0x31:                                   // write status register 2
+            if (user & MOSI) g_flashQE = (rd(SPI1_W0) & 2) != 0;
+            wr(0, WRDI);                             // a finished write clears "write enabled"
+            return;
+        case 0x01:                                   // write status register 1, with 2 bytes also 2
+        {
+            const uint32_t mosi = rd(SPI1_MOSI_DLEN);
+            if (!(user & MOSI) || (mosi & 0xFFFFFF) < 15) break;
+            g_flashQE = (rd(SPI1_W0) & 0x200) != 0;
+            wr(SPI1_MOSI_DLEN, 7);
+            wr(0, (uint32_t)data);
+            wr(SPI1_MOSI_DLEN, mosi);
+            return;
+        }
+        case 0xEB:                                   // QIO read: 24 address bits (+ 8 mode bits), dummy cycles
+            wr(SPI1_USER2, (user2 & ~0xFFu) | 0x03);
+            wr(SPI1_USER, user & ~DUMMY);
+            if ((user1 >> 26) > 23) wr(SPI1_USER1, (user1 & 0x03FFFFFFu) | (23u << 26));
+            wr(0, (uint32_t)data);
+            wr(SPI1_USER2, user2);
+            wr(SPI1_USER, user);
+            wr(SPI1_USER1, user1);
+            return;
+        }
+    }
+    g_spi1Orig->write(g_spi1Opaque, 0, data, size);
+}
+
+static void installSpi1Qio()
+{
+    if (!g_soc) return;
+    uint8_t* st = spiState(-1);                      // SPI1, the state before HSPI's
+    uint8_t* mr = st + OFS_SPI_IOMEM;
+    g_spi1Orig = *(const QemuMemoryRegionOps**)(mr + OFS_MR_OPS);
+    g_spi1Opaque = *(void**)(mr + OFS_MR_OPAQUE);
+    if (!g_spi1Orig || g_spi1Opaque != (void*)st || !g_spi1Orig->read || !g_spi1Orig->write)
+    { elog("WARNING: QEMU's flash controller looks different - only firmware with Flash Mode DIO starts"); return; }
+    memset(&g_spi1Ops, 0, sizeof(g_spi1Ops));
+    g_spi1Ops.read = spi1cmd_read;
+    g_spi1Ops.write = spi1cmd_write;
+    g_spi1Ops.endianness = 2;
+    g_spi1Ops.valid_min_access_size = 1;
+    g_spi1Ops.valid_max_access_size = 4;
+    g_spi1Ops.impl_min_access_size = 4;
+    g_spi1Ops.impl_max_access_size = 4;
+    const uint64_t base[2] = { 0x3FF42000ull, 0x60002000ull };
+    for (int k = 0; k < 2; k++)
+    {
+        memset(&g_spi1Mr[k], 0, sizeof(g_spi1Mr[k]));
+        q_mr_init_io(&g_spi1Mr[k], nullptr, &g_spi1Ops, nullptr, k ? "esp32link.spi1.alias" : "esp32link.spi1", 4);
+        q_mr_add_overlap(q_get_system_memory(), base[k], &g_spi1Mr[k], 10);
+    }
+    elog("flash mode QIO supported (quad enable bit, 0xEB)");
 }
 
 // QEMU puts a TMP105 temperature sensor at 0x48 on I2C0. Real parts (LM75,
@@ -4165,6 +4308,125 @@ static void patchRmtWrap(HMODULE q)
     elog("RMT wait patch applied (QEMU stalled on a pending threshold bit)");
 }
 
+// Redirect a QEMU function: mov rax, to; jmp rax at its entry.
+static bool hookFunction(void* fn, void* to)
+{
+    uint8_t code[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    memcpy(code + 2, &to, 8);
+    DWORD old = 0;
+    if (!VirtualProtect(fn, sizeof(code), PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(fn, code, sizeof(code));
+    VirtualProtect(fn, sizeof(code), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, sizeof(code));
+    return true;
+}
+
+// FreeRTOS keeps a watchpoint on the end of every task's stack. Hit while PS.INTLEVEL masks the debug interrupt (level 6:
+// interrupt entry of a task with a small stack), a chip goes on; QEMU leaves the instruction to raise the exception, does
+// not raise it, and runs the same instruction again for ever. So: no watchpoint check at that level.
+typedef void (*check_watchpoint_fn)(void* cpu, uint64_t addr, uint64_t len, uint32_t attrs, int flags, uintptr_t ra);
+static check_watchpoint_fn g_checkWatchpoint = nullptr;             // QEMU's own function
+static void checkWatchpoint(void* cpu, uint64_t addr, uint64_t len, uint32_t attrs, int flags, uintptr_t ra)
+{
+    const uint32_t* sr = (const uint32_t*)((const uint8_t*)cpu + OFS_XTENSA_ENV + 0x4C);                // sregs: PS 230, DBREAKA 144, DBREAKC 160
+    if ((sr[230] & 15) < 6) { g_checkWatchpoint(cpu, addr, len, attrs, flags, ra); return; }
+    static int told = 0;                                               // (no now_ns() here: QEMU stops with "Bad icount read")
+    const uint32_t end = sr[145] & ~31u;
+    if (told < 3 && (sr[161] >> 31) && addr + len > end && addr < (uint64_t)end + 32)
+    {
+        told++;
+        elog("WARNING: an interrupt came while a task had its stack nearly full (stack end 0x%08X): registers are saved outside the stack, the sketch may crash, also on a chip", end);
+    }
+}
+static void patchWatchpoint(HMODULE q)
+{
+    static const uint8_t want[12] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x89, 0x4D, 0x10 };   // no relative address in it
+    uint8_t* p = (uint8_t*)GetProcAddress(q, "cpu_check_watchpoint");
+    uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!p || !t || memcmp(p, want, sizeof(want))) { elog("watchpoint patch: code differs - not patched"); return; }
+    uint8_t* back = p + sizeof(want);
+    memcpy(t, want, sizeof(want));
+    t[12] = 0x48; t[13] = 0xB8; memcpy(t + 14, &back, 8); t[22] = 0xFF; t[23] = 0xE0;     // mov rax, back; jmp rax
+    g_checkWatchpoint = (check_watchpoint_fn)t;
+    hookFunction(p, (void*)checkWatchpoint);
+}
+
+// Slow start: the program switches the flash cache off and on around every flash read (over 600 times in one boot), and
+// QEMU rebuilds its whole memory map each time (0.7 ms), although the cache comes back unchanged. So "off" only sets the
+// region's flag; the map is rebuilt when it does not come back as it was. QEMU still copies changed flash pages at
+// "on" (it looks at the same flag). Difference: code that runs from flash while the cache is off (a bug, a chip stops with
+// "Cache disabled but cached memory region accessed") is not caught in that time.
+enum { OFS_MR_ENABLED = 0x9A, OFS_AS_ROOT = 0x18, OFS_AS_MAP = 0x20 };       // MemoryRegion, AddressSpace
+typedef void (*mr_set_enabled_fn)(void* mr, bool on);
+static mr_set_enabled_fn g_mrSetEnabled = nullptr;                          // QEMU's own function
+static const char* (*g_mrName)(const void* mr) = nullptr;
+static uint8_t* g_addressSpace = nullptr;                                   // address_space_memory
+static unsigned g_mapChanges = 0;                                           // rebuilds through this function
+struct CacheRegion { uint8_t* mr; bool lazyOff; void* map; unsigned changes; };
+static CacheRegion g_cacheRegions[4] = {};                                  // cpu0 / cpu1, drom0 / iram0
+static CacheRegion* cacheRegion(uint8_t* mr)
+{
+    for (CacheRegion& r : g_cacheRegions)
+    {
+        if (r.mr == mr) return &r;
+        if (r.mr) continue;
+        const char* n = g_mrName(mr);
+        if (!n || (strcmp(n, "cpu0-drom0") && strcmp(n, "cpu0-iram0") && strcmp(n, "cpu1-drom0") && strcmp(n, "cpu1-iram0"))) return nullptr;
+        r.mr = mr;
+        return &r;
+    }
+    return nullptr;
+}
+static void mrSetEnabled(void* region, bool on)                             // (QEMU holds its big lock here)
+{
+    uint8_t* mr = (uint8_t*)region;
+    if ((mr[OFS_MR_ENABLED] != 0) == on) return;
+    if (CacheRegion* r = cacheRegion(mr))
+    {
+        void* map = *(void**)(g_addressSpace + OFS_AS_MAP);                 // a new one after every rebuild
+        if (!on)
+        {
+            mr[OFS_MR_ENABLED] = 0;
+            r->lazyOff = true;
+            r->map = map;
+            r->changes = g_mapChanges;
+            return;
+        }
+        const bool same = r->lazyOff && r->map == map && r->changes == g_mapChanges;
+        r->lazyOff = false;
+        if (same) { mr[OFS_MR_ENABLED] = 1; return; }
+    }
+    g_mapChanges++;
+    g_mrSetEnabled(region, on);
+}
+static void patchCacheSwitch(HMODULE q)
+{
+    static const uint8_t want[12] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x4D, 0x10 };   // no relative address in it
+    static const uint8_t field[7] = { 0x0F, 0xB6, 0x80, OFS_MR_ENABLED, 0x00, 0x00, 0x00 };                      // movzx eax, byte [rax+9Ah]
+    uint8_t* p = (uint8_t*)GetProcAddress(q, "memory_region_set_enabled");
+    g_mrName = (const char* (*)(const void*))GetProcAddress(q, "memory_region_name");
+    g_addressSpace = (uint8_t*)GetProcAddress(q, "address_space_memory");
+    if (!p || !g_mrName || !g_addressSpace || memcmp(p, want, sizeof(want)) || memcmp(p + 19, field, sizeof(field)))
+    {
+        elog("cache switch patch: code differs (other QEMU build) - not patched");
+        return;
+    }
+    uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t) return;
+    uint8_t* back = p + sizeof(want);
+    memcpy(t, want, sizeof(want));
+    t[12] = 0x48; t[13] = 0xB8; memcpy(t + 14, &back, 8); t[22] = 0xFF; t[23] = 0xE0;     // mov rax, back; jmp rax
+    g_mrSetEnabled = (mr_set_enabled_fn)t;
+    if (hookFunction(p, (void*)mrSetEnabled)) elog("cache switch patch applied (no new memory map for every flash read)");
+}
+// After qemu_init: the AddressSpace layout is as expected, else every switch rebuilds the map as before.
+static void checkCacheSwitch(HMODULE q)
+{
+    if (!g_mrSetEnabled || *(void**)(g_addressSpace + OFS_AS_ROOT) == (void*)q_get_system_memory()) return;
+    elog("cache switch patch: AddressSpace differs - switched off");
+    hookFunction((void*)GetProcAddress(q, "memory_region_set_enabled"), (void*)g_mrSetEnabled);
+}
+
 // Wi-Fi soft-AP (WiFi.softAP): when the ESP32 sends beacons, QEMU's esp32_wifi_ap.c plays a station
 // that joins it (probe request -> probe response -> authentication -> association -> DHCP).
 // Its probe request carries a DS Parameter element with QEMU's "current channel" variable, which
@@ -4578,9 +4840,7 @@ static std::string prepareFlash(const std::string& src)
         fail("'%s' is not a merged image (no bootloader at 0x1000). In Arduino IDE use "
              "Sketch -> Export Compiled Binary and pick the *.merged.bin file", src.c_str());
     // Byte 2 of the image header is the SPI mode: 0 QIO, 1 QOUT, 2 DIO, 3 DOUT.
-    if (img[0x1002] != 2)
-        elog("WARNING: flash mode byte is %u, not DIO (2). If the firmware does not boot, "
-             "set Tools -> Flash Mode -> DIO and export again", img[0x1002]);
+    if (img[0x1002] > 3) elog("WARNING: flash mode byte is %u, not one of 0 (QIO) .. 3 (DOUT)", img[0x1002]);
     g_btOn = btPatchFirmware(img, src, elog);      // Bluetooth sketch: our controller instead of Espressif's
 
     char tmp[MAX_PATH], name[MAX_PATH];
@@ -4704,6 +4964,8 @@ int main(int argc, char** argv)
     if (!g_timersState) elog("WARNING: timers_state not exported - millis() stops during I2C / SPI steps");
     patchRmtWrap(q);
     patchSoftApProbe(q);
+    patchWatchpoint(q);
+    patchCacheSwitch(q);
     q_slirp_add_fwd = (int (*)(void*, int, uint32_t, int, uint32_t, int))GetProcAddress(q, "slirp_add_hostfwd");
     q_slirp_remove_fwd = (int (*)(void*, int, uint32_t, int))GetProcAddress(q, "slirp_remove_hostfwd");
     renameAccessPoint(q);
@@ -4794,6 +5056,7 @@ int main(int argc, char** argv)
     }
 
     for (int u = 0; u < 3; u++) g_uartBaud[u] = q_get_internals(QI_UART0_BAUD + u);
+    checkCacheSwitch(q);
     initClockProbe();
     g_iomux = q_get_internals(QI_IOMUX);
     g_iomuxW = (uint32_t*)g_iomux;
@@ -4811,11 +5074,13 @@ int main(int argc, char** argv)
     installGpio1();
     installSens();
     installRmtRx();
+    installRmtConf();
     installCan(q);
     installPcnt(q);
     installMcpwm(q);
     installI2cSlave();
     installSpiSlave(q);
+    installSpi1Qio();
     installI2s(q);
     installSleep();
     installTsf();
