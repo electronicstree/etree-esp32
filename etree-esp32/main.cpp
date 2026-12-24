@@ -4351,6 +4351,67 @@ static void patchWatchpoint(HMODULE q)
     hookFunction(p, (void*)checkWatchpoint);
 }
 
+// setCpuFrequencyMhz(): QEMU computes CCOUNT as ccount_base + (now - time_base) x CPU clock, so a clock change re-scaled the
+// whole time since the start: CCOUNT jumped, and the FreeRTOS tick (CCOMPARE) came much too late or many ticks came at once
+// (delay(20) = 95 ms at 160 MHz, seconds later on). Now CCOUNT goes on from its value, and a pending CCOMPARE is moved to
+// the new clock (Espressif's newer QEMU does the same in xtensa_cpu_clock_changed()).
+enum { OFS_XTENSA_CLOCK = 0x3AF8, OFS_CLOCK_PERIOD = 0x28, OFS_ENV_CCOMPARE = 0x1280, OFS_ENV_CCOUNT_TIME = 0x12B8, OFS_ENV_CCOUNT_BASE = 0x12C0,
+       OFS_ENV_SREGS = 0x4C, SR_CCOUNT = 234, SR_CCOMPARE = 240 };          // XtensaCPU, Clock, CPUXtensaState (DWARF)
+typedef bool (*clock_set_fn)(void* clk, uint64_t period);
+static clock_set_fn g_clockSet = nullptr;                                   // QEMU's own function
+static void     (*q_update_ccount)(void* env) = nullptr;
+static bool     (*q_timer_pending)(void* timer) = nullptr;
+static uint64_t (*q_timer_expire)(void* timer) = nullptr;
+static bool clockSet(void* clk, uint64_t period)
+{
+    int c = -1;
+    uint8_t* env = nullptr;
+    if (g_soc && period && *(const uint64_t*)((const uint8_t*)clk + OFS_CLOCK_PERIOD) != period)
+        for (int i = 0; i < 2 && c < 0; i++)
+        {
+            uint8_t* cpu = (uint8_t*)q_get_cpu(i);
+            if (cpu && *(void**)(cpu + OFS_XTENSA_CLOCK) == clk) { c = i; env = cpu + OFS_XTENSA_ENV; }
+        }
+    if (c < 0) return g_clockSet(clk, period);
+    if (g_cpuStalled[c])                                                    // light sleep: this core's CCOUNT stands still, see stallCpu()
+    {
+        const int64_t now = now_ns();
+        *(uint64_t*)(env + OFS_ENV_TIME_BASE) += (uint64_t)(now - g_stallNs[c]);
+        g_stallNs[c] = now;
+    }
+    uint32_t* sr = (uint32_t*)(env + OFS_ENV_SREGS);
+    q_update_ccount(env);                                                   // with the old clock
+    const uint32_t count = sr[SR_CCOUNT];
+    const uint64_t base = *(const uint64_t*)(env + OFS_ENV_CCOUNT_TIME);
+    *(uint32_t*)(env + OFS_ENV_CCOUNT_BASE) = count;
+    *(uint64_t*)(env + OFS_ENV_TIME_BASE) = base;
+    const bool changed = g_clockSet(clk, period);
+    for (int i = 0; i < 3; i++)
+    {
+        void* t = *(void**)(env + OFS_ENV_CCOMPARE + 16 * i + 8);
+        if (!t || !q_timer_pending(t) || q_timer_expire(t) <= base) continue;                 // (due already: it fires now)
+        const uint64_t cycles = (uint64_t)(uint32_t)(sr[SR_CCOMPARE + i] - count - 1) + 1;
+        uint64_t hi, lo = _umul128(cycles, period, &hi);                    // period: 2^-32 ns
+        q_timer_mod_ns((QemuTimerStorage*)t, (int64_t)(base + ((hi << 32) | (lo >> 32))));
+    }
+    return changed;
+}
+static void patchCpuClock(HMODULE q)
+{
+    static const uint8_t want[12] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x4D, 0x10 };   // no relative address in it
+    uint8_t* p = (uint8_t*)GetProcAddress(q, "clock_set");
+    q_update_ccount = (void (*)(void*))GetProcAddress(q, "helper_update_ccount");
+    q_timer_pending = (bool (*)(void*))GetProcAddress(q, "timer_pending");
+    q_timer_expire = (uint64_t (*)(void*))GetProcAddress(q, "timer_expire_time_ns");
+    uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!p || !t || !q_update_ccount || !q_timer_pending || !q_timer_expire || memcmp(p, want, sizeof(want))) { elog("CPU clock patch: code differs - not patched"); return; }
+    uint8_t* back = p + sizeof(want);
+    memcpy(t, want, sizeof(want));
+    t[12] = 0x48; t[13] = 0xB8; memcpy(t + 14, &back, 8); t[22] = 0xFF; t[23] = 0xE0;     // mov rax, back; jmp rax
+    g_clockSet = (clock_set_fn)t;
+    if (hookFunction(p, (void*)clockSet)) elog("CPU clock patch applied (the cycle counter goes on at a clock change)");
+}
+
 // Slow start: the program switches the flash cache off and on around every flash read (over 600 times in one boot), and
 // QEMU rebuilds its whole memory map each time (0.7 ms), although the cache comes back unchanged. So "off" only sets the
 // region's flag; the map is rebuilt when it does not come back as it was. QEMU still copies changed flash pages at
@@ -4965,6 +5026,7 @@ int main(int argc, char** argv)
     patchRmtWrap(q);
     patchSoftApProbe(q);
     patchWatchpoint(q);
+    patchCpuClock(q);
     patchCacheSwitch(q);
     q_slirp_add_fwd = (int (*)(void*, int, uint32_t, int, uint32_t, int))GetProcAddress(q, "slirp_add_hostfwd");
     q_slirp_remove_fwd = (int (*)(void*, int, uint32_t, int))GetProcAddress(q, "slirp_remove_hostfwd");
